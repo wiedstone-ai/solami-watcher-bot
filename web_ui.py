@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""
+Flask HTTP Control & Monitoring UI for Solana Watcher Bot.
+Listens on 0.0.0.0:8080 by default.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from flask import Flask, jsonify, render_template_string, request, send_file
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+STATE_F = os.path.join(BASE, "state.json")
+TRADES_F = os.path.join(BASE, "trades.jsonl")
+STRATEGY_F = os.path.join(BASE, "strategy.json")
+STRATEGIES_DIR = os.path.join(BASE, "strategies")
+CAND_F = os.path.join(BASE, "candidates.json")
+PRICE_F = os.path.join(BASE, "prices.json")
+DASH_F = os.path.join(BASE, "dashboard.html")
+LIVE_CFG_F = os.path.join(BASE, "live_config.json")
+
+app = Flask(__name__)
+
+# Background auto-loop state
+_loop_lock = threading.Lock()
+_loop_running = False
+_loop_interval = 60
+_loop_thread = None
+_last_run_result = None
+_last_run_at = None
+_logs = []
+
+
+def add_log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    _logs.append(f"[{ts}] {msg}")
+    if len(_logs) > 200:
+        del _logs[: len(_logs) - 200]
+
+
+def read_json_safe(path: str, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def read_trades_safe(limit: int = 50):
+    if not os.path.exists(TRADES_F):
+        return []
+    rows = []
+    try:
+        with open(TRADES_F, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    pass
+    except Exception:
+        return []
+    return list(reversed(rows[-limit:]))
+
+
+def get_active_strategy() -> str:
+    data = read_json_safe(STRATEGY_F, {})
+    if isinstance(data, dict) and data.get("name"):
+        return str(data["name"])
+    return "balanced (default)"
+
+
+def get_presets():
+    if not os.path.isdir(STRATEGIES_DIR):
+        return []
+    return sorted(
+        f[:-5] for f in os.listdir(STRATEGIES_DIR) if f.endswith(".json")
+    )
+
+
+def run_engine_cycle():
+    global _last_run_result, _last_run_at
+    try:
+        proc = subprocess.run(
+            [sys.executable, os.path.join(BASE, "engine.py")],
+            cwd=BASE,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        _last_run_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        if out:
+            try:
+                _last_run_result = json.loads(out.splitlines()[-1])
+            except Exception:
+                _last_run_result = {"raw": out}
+        else:
+            _last_run_result = {"ok": proc.returncode == 0, "stderr": err}
+
+        if os.path.exists(os.path.join(BASE, "build_dashboard.py")):
+            subprocess.run(
+                [sys.executable, os.path.join(BASE, "build_dashboard.py")],
+                cwd=BASE,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        add_log(f"Engine run rc={proc.returncode}: {out.splitlines()[-1] if out else err}")
+        return _last_run_result
+    except Exception as e:
+        add_log(f"Engine error: {e}")
+        return {"ok": False, "error": str(e)}
+
+
+def _loop_worker():
+    global _loop_running
+    add_log(f"Auto-loop started (interval={_loop_interval}s)")
+    while True:
+        with _loop_lock:
+            if not _loop_running:
+                break
+            interval = _loop_interval
+        run_engine_cycle()
+        for _ in range(interval):
+            with _loop_lock:
+                if not _loop_running:
+                    break
+            time.sleep(1)
+    add_log("Auto-loop stopped")
+
+
+HTML_TEMPLATE = """<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Solami Watcher Bot — Control & Monitor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --green: #16a34a;
+      --green-bg: #dcfce7;
+      --red: #dc2626;
+      --red-bg: #fee2e2;
+      --amber: #d97706;
+      --amber-bg: #fef3c7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Inter', 'Segoe UI', 'Roboto', sans-serif;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .sub {
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 2px;
+    }
+    .badges {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .badge.ok { background: var(--green-bg); color: var(--green); border-color: #bbf7d0; }
+    .badge.warn { background: var(--amber-bg); color: var(--amber); border-color: #fde68a; }
+    .badge.off { background: #f1f5f9; color: var(--muted); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .card-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .card-val {
+      font-size: 24px;
+      font-weight: 700;
+      margin-top: 6px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 20px;
+    }
+    button, select, input {
+      font-family: inherit;
+      font-size: 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      background: var(--card);
+      color: var(--text);
+    }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button.danger {
+      background: var(--red);
+      color: #ffffff;
+      border-color: var(--red);
+    }
+    button.secondary:hover { background: #f1f5f9; }
+    .section {
+      margin-bottom: 20px;
+    }
+    .section-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0 0 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      background: #f8fafc;
+    }
+    .pos { color: var(--green); font-weight: 600; }
+    .neg { color: var(--red); font-weight: 600; }
+    pre.logs {
+      margin: 0;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: 'Inter', 'Segoe UI', sans-serif;
+      font-size: 12px;
+      max-height: 240px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .empty {
+      color: var(--muted);
+      font-size: 13px;
+      padding: 12px 0;
+    }
+    a.link-btn {
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Solami Watcher Bot</h1>
+        <div class="sub">HTTP Control &amp; Monitoring Panel (Paper Mode Default)</div>
+      </div>
+      <div class="badges">
+        <span id="loopBadge" class="badge off">Loop: Stopped</span>
+        <span id="modeBadge" class="badge warn">Mode: PAPER</span>
+        <a class="link-btn" href="/dashboard" target="_blank">Buka Static Dashboard &rarr;</a>
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-label">Equity (Paper)</div>
+        <div class="card-val" id="equityVal">$0.00</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Cash Tersedia</div>
+        <div class="card-val" id="cashVal">$0.00</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Open Positions</div>
+        <div class="card-val" id="posCount">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Active Strategy</div>
+        <div class="card-val" style="font-size:18px" id="strategyVal">-</div>
+      </div>
+    </div>
+
+    <div class="card section">
+      <div class="section-title">Kontrol Bot</div>
+      <div class="controls">
+        <button class="secondary" onclick="runSetup()">Init Setup</button>
+        <button class="primary" onclick="runOnce()">Run Engine Sekali</button>
+        <label style="font-size:13px; color:var(--muted)">Interval (detik):</label>
+        <input id="intervalInput" type="number" min="15" max="900" value="60" style="width:84px" />
+        <button id="startLoopBtn" class="primary" onclick="startLoop()">Start Auto-Loop</button>
+        <button id="stopLoopBtn" class="danger" onclick="stopLoop()">Stop Auto-Loop</button>
+        <select id="strategySelect"></select>
+        <button class="secondary" onclick="applyStrategy()">Terapkan Strategy</button>
+        <button class="secondary" onclick="refreshStatus()">Refresh</button>
+      </div>
+      <div id="actionMsg" class="sub">Siap.</div>
+    </div>
+
+    <div class="card section">
+      <div class="section-title">
+        <span>Open Positions</span>
+        <span class="sub" id="lastRunAt">Belum pernah dijalankan</span>
+      </div>
+      <div id="positionsWrap"></div>
+    </div>
+
+    <div class="card section">
+      <div class="section-title">Riwayat Trades Terbaru</div>
+      <div id="tradesWrap"></div>
+    </div>
+
+    <div class="card section">
+      <div class="section-title">Log Aktivitas</div>
+      <pre id="logsBox" class="logs">Memuat log...</pre>
+    </div>
+  </div>
+
+  <script>
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      return res.json();
+    }
+
+    function fmtUsd(v) {
+      if (v === null || v === undefined || isNaN(v)) return "-";
+      return "$" + Number(v).toFixed(2);
+    }
+
+    async function refreshStatus() {
+      const d = await api("/api/status");
+      document.getElementById("equityVal").textContent = fmtUsd(d.equity);
+      document.getElementById("cashVal").textContent = fmtUsd(d.cash);
+      document.getElementById("posCount").textContent = String(d.positions.length);
+      document.getElementById("strategyVal").textContent = d.strategy;
+      document.getElementById("lastRunAt").textContent = d.last_run_at ? ("Last run: " + d.last_run_at) : "Belum ada eksekusi di sesi ini";
+
+      const lb = document.getElementById("loopBadge");
+      if (d.loop_running) {
+        lb.className = "badge ok";
+        lb.textContent = "Loop: Running (" + d.loop_interval + "s)";
+      } else {
+        lb.className = "badge off";
+        lb.textContent = "Loop: Stopped";
+      }
+
+      const sel = document.getElementById("strategySelect");
+      if (sel.options.length === 0 && d.presets) {
+        d.presets.forEach(p => {
+          const opt = document.createElement("option");
+          opt.value = p;
+          opt.textContent = "Preset: " + p;
+          sel.appendChild(opt);
+        });
+      }
+
+      // Positions table
+      const pw = document.getElementById("positionsWrap");
+      if (!d.positions.length) {
+        pw.innerHTML = '<div class="empty">Belum ada posisi terbuka.</div>';
+      } else {
+        let html = "<table><thead><tr><th>Symbol / Mint</th><th>Entry Price</th><th>Cost USD</th><th>Tokens</th><th>Probe</th></tr></thead><tbody>";
+        d.positions.forEach(p => {
+          html += `<tr>
+            <td><strong>${p.symbol || "-"}</strong><div class="sub">${p.mint || ""}</div></td>
+            <td>${p.entry_price ?? "-"}</td>
+            <td>${fmtUsd(p.cost_usd)}</td>
+            <td>${p.tokens ?? "-"}</td>
+            <td>${p.is_probe ? "Probe ($1)" : "Full"}</td>
+          </tr>`;
+        });
+        html += "</tbody></table>";
+        pw.innerHTML = html;
+      }
+
+      // Trades table
+      const tw = document.getElementById("tradesWrap");
+      if (!d.trades.length) {
+        tw.innerHTML = '<div class="empty">Belum ada riwayat trade.</div>';
+      } else {
+        let html = "<table><thead><tr><th>Waktu</th><th>Side</th><th>Symbol</th><th>USD</th><th>PnL</th><th>Alasan</th></tr></thead><tbody>";
+        d.trades.forEach(t => {
+          const pnl = t.pnl_usd;
+          const cls = pnl > 0 ? "pos" : (pnl < 0 ? "neg" : "");
+          html += `<tr>
+            <td>${t.ts || t.time || "-"}</td>
+            <td>${t.side || t.action || "-"}</td>
+            <td>${t.symbol || t.mint || "-"}</td>
+            <td>${fmtUsd(t.usd || t.amount_usd)}</td>
+            <td class="${cls}">${pnl !== undefined ? fmtUsd(pnl) : "-"}</td>
+            <td>${t.reason || "-"}</td>
+          </tr>`;
+        });
+        html += "</tbody></table>";
+        tw.innerHTML = html;
+      }
+
+      document.getElementById("logsBox").textContent = (d.logs && d.logs.length) ? d.logs.join("\\n") : "Belum ada log.";
+    }
+
+    async function runSetup() {
+      document.getElementById("actionMsg").textContent = "Menjalankan setup.py...";
+      const r = await api("/api/setup", { method: "POST" });
+      document.getElementById("actionMsg").textContent = r.message || JSON.stringify(r);
+      refreshStatus();
+    }
+
+    async function runOnce() {
+      document.getElementById("actionMsg").textContent = "Menjalankan engine.py...";
+      const r = await api("/api/run-once", { method: "POST" });
+      document.getElementById("actionMsg").textContent = "Selesai: " + JSON.stringify(r.result);
+      refreshStatus();
+    }
+
+    async function startLoop() {
+      const interval = parseInt(document.getElementById("intervalInput").value || "60", 10);
+      const r = await api("/api/loop/start", { method: "POST", body: JSON.stringify({ interval }) });
+      document.getElementById("actionMsg").textContent = r.message;
+      refreshStatus();
+    }
+
+    async function stopLoop() {
+      const r = await api("/api/loop/stop", { method: "POST" });
+      document.getElementById("actionMsg").textContent = r.message;
+      refreshStatus();
+    }
+
+    async function applyStrategy() {
+      const preset = document.getElementById("strategySelect").value;
+      const r = await api("/api/strategy", { method: "POST", body: JSON.stringify({ preset }) });
+      document.getElementById("actionMsg").textContent = r.message;
+      refreshStatus();
+    }
+
+    refreshStatus();
+    setInterval(refreshStatus, 5000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.route("/")
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+
+@app.route("/dashboard")
+def static_dashboard():
+    if os.path.exists(DASH_F):
+        return send_file(DASH_F)
+    return "dashboard.html belum dibuat. Klik 'Init Setup' atau 'Run Engine Sekali' dulu.", 404
+
+
+@app.route("/api/status")
+def api_status():
+    state = read_json_safe(STATE_F, {})
+    positions_raw = state.get("positions") or {}
+    if isinstance(positions_raw, dict):
+        positions = [{"mint": k, **v} for k, v in positions_raw.items()]
+    elif isinstance(positions_raw, list):
+        positions = positions_raw
+    else:
+        positions = []
+
+    with _loop_lock:
+        running = _loop_running
+        interval = _loop_interval
+
+    return jsonify({
+        "ok": True,
+        "mode": "PAPER",
+        "live_configured": os.path.exists(LIVE_CFG_F),
+        "equity": state.get("equity", 100.0 if not state else 0.0),
+        "cash": state.get("cash", 100.0 if not state else 0.0),
+        "positions": positions,
+        "trades": read_trades_safe(30),
+        "strategy": get_active_strategy(),
+        "presets": get_presets(),
+        "candidates_exists": os.path.exists(CAND_F),
+        "prices_exists": os.path.exists(PRICE_F),
+        "loop_running": running,
+        "loop_interval": interval,
+        "last_run_at": _last_run_at,
+        "last_run_result": _last_run_result,
+        "logs": _logs[-60:],
+    })
+
+
+@app.route("/api/setup", methods=["POST"])
+def api_setup():
+    try:
+        proc = subprocess.run(
+            [sys.executable, os.path.join(BASE, "setup.py")],
+            cwd=BASE,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        msg = (proc.stdout or proc.stderr or "").strip()
+        add_log(f"setup.py rc={proc.returncode}")
+        return jsonify({"ok": proc.returncode == 0, "message": msg[:500]})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@app.route("/api/run-once", methods=["POST"])
+def api_run_once():
+    result = run_engine_cycle()
+    return jsonify({"ok": True, "result": result})
+
+
+@app.route("/api/loop/start", methods=["POST"])
+def api_loop_start():
+    global _loop_running, _loop_interval, _loop_thread
+    body = request.get_json(silent=True) or {}
+    interval = max(15, min(900, int(body.get("interval", 60))))
+    with _loop_lock:
+        _loop_interval = interval
+        if _loop_running:
+            return jsonify({"ok": True, "message": f"Auto-loop sudah berjalan ({interval}s)."})
+        _loop_running = True
+        _loop_thread = threading.Thread(target=_loop_worker, daemon=True)
+        _loop_thread.start()
+    return jsonify({"ok": True, "message": f"Auto-loop dimulai (interval {interval}s)."})
+
+
+@app.route("/api/loop/stop", methods=["POST"])
+def api_loop_stop():
+    global _loop_running
+    with _loop_lock:
+        _loop_running = False
+    return jsonify({"ok": True, "message": "Permintaan stop auto-loop dikirim."})
+
+
+@app.route("/api/strategy", methods=["POST"])
+def api_strategy():
+    body = request.get_json(silent=True) or {}
+    preset = str(body.get("preset", "")).strip()
+    src = os.path.join(STRATEGIES_DIR, f"{preset}.json")
+    if not preset or not os.path.exists(src):
+        return jsonify({"ok": False, "message": f"Preset '{preset}' tidak ditemukan."}), 400
+    shutil.copyfile(src, STRATEGY_F)
+    add_log(f"Strategy switched to preset '{preset}'")
+    return jsonify({"ok": True, "message": f"Strategy diubah ke '{preset}'."})
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    add_log(f"Flask UI started on 0.0.0.0:{port}")
+    app.run(host="0.0.0.0", port=port, debug=False)
