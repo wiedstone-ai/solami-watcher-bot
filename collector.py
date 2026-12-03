@@ -221,6 +221,12 @@ def main():
     with open(PRICE_F, "w", encoding="utf-8") as f:
         json.dump(prices, f, indent=2)
 
+    try:
+        from sim_engine import append_forwardtest_snapshot
+        append_forwardtest_snapshot(candidates, prices)
+    except Exception:
+        pass
+
     print(json.dumps({"ok": True, "collected": len(candidates), "sol_h1_pct": sol_h1}))
 
 
