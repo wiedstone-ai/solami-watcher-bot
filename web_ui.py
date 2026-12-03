@@ -23,6 +23,7 @@ CAND_F = os.path.join(BASE, "candidates.json")
 PRICE_F = os.path.join(BASE, "prices.json")
 DASH_F = os.path.join(BASE, "dashboard.html")
 LIVE_CFG_F = os.path.join(BASE, "live_config.json")
+HISTORY_F = os.path.join(BASE, "equity_history.jsonl")
 
 app = Flask(__name__)
 
@@ -130,6 +131,22 @@ def run_engine_cycle():
                 timeout=30,
             )
         add_log(f"Engine run rc={proc.returncode}: {out.splitlines()[-1] if out else err}")
+        if isinstance(_last_run_result, dict) and _last_run_result.get("ok"):
+            prices_data = read_json_safe(PRICE_F, {})
+            hist_pt = {
+                "ts": _last_run_at,
+                "equity": _last_run_result.get("equity", 0),
+                "cash": _last_run_result.get("cash", 0),
+                "candidates": _last_run_result.get("candidates", 0),
+                "passed": _last_run_result.get("passed", 0),
+                "positions": _last_run_result.get("positions", 0),
+                "sol_h1_pct": prices_data.get("sol_h1_pct"),
+            }
+            try:
+                with open(HISTORY_F, "a", encoding="utf-8") as hf:
+                    hf.write(json.dumps(hist_pt) + "\n")
+            except Exception:
+                pass
         return _last_run_result
     except Exception as e:
         add_log(f"Engine error: {e}")
@@ -162,6 +179,7 @@ HTML_TEMPLATE = """<!doctype html>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <style>
     :root {
       --bg: #f8fafc;
@@ -394,6 +412,30 @@ HTML_TEMPLATE = """<!doctype html>
       <div id="actionMsg" class="sub">Siap.</div>
     </div>
 
+    <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));">
+      <div class="card">
+        <div class="section-title">
+          <span>Peta Kandidat (Liquidity vs Change 1h %)</span>
+          <span id="solRegimeBadge" class="badge off">SOL 1h: -</span>
+        </div>
+        <div style="height:240px; position:relative;"><canvas id="scatterChart"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="section-title">
+          <span>Pipeline Penyaringan Bot</span>
+          <span class="sub">Candidates &rarr; Watchlist &rarr; Positions</span>
+        </div>
+        <div style="height:240px; position:relative;"><canvas id="funnelChart"></canvas></div>
+      </div>
+      <div class="card">
+        <div class="section-title">
+          <span>Kurva Equity &amp; Cash (USD)</span>
+          <span class="sub">Histori per Siklus</span>
+        </div>
+        <div style="height:240px; position:relative;"><canvas id="equityChart"></canvas></div>
+      </div>
+    </div>
+
     <div class="card section">
       <div class="section-title">
         <span>Open Positions</span>
@@ -496,6 +538,131 @@ HTML_TEMPLATE = """<!doctype html>
       }
 
       document.getElementById("logsBox").textContent = (d.logs && d.logs.length) ? d.logs.join("\\n") : "Belum ada log.";
+      renderCharts(d);
+    }
+
+    let scatterChart = null;
+    let funnelChart = null;
+    let equityChart = null;
+    Chart.defaults.font.family = "'Inter', 'Segoe UI', 'Roboto', sans-serif";
+    Chart.defaults.color = "#475569";
+
+    function renderCharts(d) {
+      const sb = document.getElementById("solRegimeBadge");
+      if (d.sol_h1_pct === null || d.sol_h1_pct === undefined) {
+        sb.className = "badge off";
+        sb.textContent = "SOL 1h: N/A";
+      } else {
+        const ok = Number(d.sol_h1_pct) > -3.0;
+        sb.className = ok ? "badge ok" : "badge warn";
+        sb.textContent = "SOL 1h: " + Number(d.sol_h1_pct).toFixed(2) + "%" + (ok ? " (Aman)" : " (Halt <= -3%)");
+      }
+
+      // 1. Scatter: Liquidity (USD) vs Price Change 1h (%)
+      const cands = d.candidates || [];
+      const normalPts = [];
+      const watchPts = [];
+      const posPts = [];
+      cands.forEach(c => {
+        if (c.liquidity_usd == null || c.price_change_h1_pct == null) return;
+        const pt = {
+          x: Number(c.liquidity_usd),
+          y: Math.max(-95, Math.min(350, Number(c.price_change_h1_pct))),
+          rawY: Number(c.price_change_h1_pct),
+          symbol: c.symbol || "?",
+          vol: c.volume_1h_usd || 0,
+          age: c.age_min,
+          txns: c.txns_h1 || 0,
+        };
+        if (c.in_pos) posPts.push(pt);
+        else if (c.in_watch) watchPts.push(pt);
+        else normalPts.push(pt);
+      });
+
+      const scatterCtx = document.getElementById("scatterChart").getContext("2d");
+      if (scatterChart) scatterChart.destroy();
+      scatterChart = new Chart(scatterCtx, {
+        type: "scatter",
+        data: {
+          datasets: [
+            { label: "Kandidat Lain", data: normalPts, backgroundColor: "#94a3b8", pointRadius: 4 },
+            { label: "Watchlist (Pass)", data: watchPts, backgroundColor: "#16a34a", pointRadius: 6 },
+            { label: "Open Position", data: posPts, backgroundColor: "#2563eb", pointRadius: 7 },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          scales: {
+            x: { type: "logarithmic", title: { display: true, text: "Liquidity (USD, log)" }, grid: { color: "#f1f5f9" } },
+            y: { title: { display: true, text: "Change 1h (%)" }, grid: { color: "#f1f5f9" } },
+          },
+          plugins: {
+            tooltip: {
+              callbacks: {
+                label: (ctx) => {
+                  const r = ctx.raw;
+                  return `${r.symbol}: Liq $${Math.round(r.x).toLocaleString()} | 1h ${r.rawY.toFixed(1)}% | Vol $${Math.round(r.vol).toLocaleString()} | Txns ${r.txns}`;
+                },
+              },
+            },
+          },
+        },
+      });
+
+      // 2. Funnel bar chart
+      const funnelCtx = document.getElementById("funnelChart").getContext("2d");
+      if (funnelChart) funnelChart.destroy();
+      funnelChart = new Chart(funnelCtx, {
+        type: "bar",
+        data: {
+          labels: ["Candidates", "Watchlist", "Open Positions"],
+          datasets: [{
+            label: "Jumlah Token",
+            data: [cands.length, d.watch_count || 0, (d.positions || []).length],
+            backgroundColor: ["#64748b", "#16a34a", "#2563eb"],
+            borderRadius: 6,
+          }],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: "#f1f5f9" } },
+            x: { grid: { display: false } },
+          },
+        },
+      });
+
+      // 3. Equity & Cash curve
+      const hist = d.history || [];
+      const labels = hist.length ? hist.map(h => (h.ts || "").slice(11, 19)) : ["Now"];
+      const eqData = hist.length ? hist.map(h => h.equity) : [d.equity];
+      const cashData = hist.length ? hist.map(h => h.cash) : [d.cash];
+      const eqCtx = document.getElementById("equityChart").getContext("2d");
+      if (equityChart) equityChart.destroy();
+      equityChart = new Chart(eqCtx, {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "Equity ($)", data: eqData, borderColor: "#2563eb", backgroundColor: "rgba(37,99,235,0.08)", fill: true, tension: 0.25 },
+            { label: "Cash ($)", data: cashData, borderColor: "#16a34a", borderDash: [4, 4], fill: false, tension: 0.25 },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          scales: {
+            y: { grid: { color: "#f1f5f9" } },
+            x: { grid: { display: false } },
+          },
+        },
+      });
     }
 
     async function runSetup() {
@@ -558,10 +725,54 @@ def api_status():
     positions_raw = state.get("positions") or {}
     if isinstance(positions_raw, dict):
         positions = [{"mint": k, **v} for k, v in positions_raw.items()]
+        pos_mints = set(positions_raw.keys())
     elif isinstance(positions_raw, list):
         positions = positions_raw
+        pos_mints = {p.get("mint") for p in positions_raw if isinstance(p, dict)}
     else:
         positions = []
+        pos_mints = set()
+
+    watch_raw = state.get("watch") or {}
+    watch_mints = set(watch_raw.keys()) if isinstance(watch_raw, dict) else set()
+
+    cands_raw = read_json_safe(CAND_F, [])
+    candidates = []
+    if isinstance(cands_raw, list):
+        for c in cands_raw:
+            if not isinstance(c, dict):
+                continue
+            m = c.get("mint")
+            buys = c.get("txns_h1_buys")
+            sells = c.get("txns_h1_sells")
+            txns = (buys or 0) + (sells or 0) if (buys is not None or sells is not None) else None
+            candidates.append({
+                "mint": m,
+                "symbol": c.get("symbol"),
+                "price_usd": c.get("price_usd"),
+                "liquidity_usd": c.get("liquidity_usd"),
+                "volume_1h_usd": c.get("volume_1h_usd"),
+                "price_change_h1_pct": c.get("price_change_h1_pct"),
+                "age_min": c.get("age_min"),
+                "txns_h1": txns,
+                "in_watch": m in watch_mints,
+                "in_pos": m in pos_mints,
+            })
+
+    prices_data = read_json_safe(PRICE_F, {})
+    history = []
+    if os.path.exists(HISTORY_F):
+        try:
+            with open(HISTORY_F, "r", encoding="utf-8") as hf:
+                for line in hf:
+                    line = line.strip()
+                    if line:
+                        try:
+                            history.append(json.loads(line))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
 
     with _loop_lock:
         running = _loop_running
@@ -579,6 +790,10 @@ def api_status():
         "presets": get_presets(),
         "candidates_exists": os.path.exists(CAND_F),
         "prices_exists": os.path.exists(PRICE_F),
+        "candidates": candidates,
+        "watch_count": len(watch_mints),
+        "sol_h1_pct": prices_data.get("sol_h1_pct") if isinstance(prices_data, dict) else None,
+        "history": history[-60:],
         "loop_running": running,
         "loop_interval": interval,
         "last_run_at": _last_run_at,
