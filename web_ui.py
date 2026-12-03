@@ -90,6 +90,19 @@ def get_presets():
 def run_engine_cycle():
     global _last_run_result, _last_run_at
     try:
+        collector_path = os.path.join(BASE, "collector.py")
+        if os.path.exists(collector_path):
+            cproc = subprocess.run(
+                [sys.executable, collector_path],
+                cwd=BASE,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            cout = (cproc.stdout or "").strip()
+            cerr = (cproc.stderr or "").strip()
+            add_log(f"Collector rc={cproc.returncode}: {cout.splitlines()[-1] if cout else cerr}")
+
         proc = subprocess.run(
             [sys.executable, os.path.join(BASE, "engine.py")],
             cwd=BASE,
